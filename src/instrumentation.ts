@@ -47,7 +47,7 @@ const DEFAULT_INTERVALS: Record<string, number> = {
   EV_GR: 24, EV_IE: 24, EV_HR: 24, EV_CH: 24, EV_PL: 24, EV_CZ: 24,
   EV_HU: 24, EV_BG: 24, EV_SK: 24, EV_DK: 24, EV_SE: 24, EV_NO: 24,
   EV_RS: 24, EV_FI: 24, EV_EE: 24, EV_LV: 24, EV_LT: 24, EV_BA: 24,
-  EV_MK: 24, EV_TR: 24, EV_MD: 24, EV_AU: 24, EV_AR: 24, EV_MX: 24,
+  EV_MK: 24, EV_TR: 24, EV_MD: 24, EV_AU: 24, EV_AR: 24, EV_MX: 24, EV_US: 24,
 };
 
 export async function register() {
@@ -175,6 +175,7 @@ export async function register() {
     EV_AU: () => new OCMScraper("AU"),
     EV_AR: () => new OCMScraper("AR"),
     EV_MX: () => new OCMScraper("MX"),
+    EV_US: () => new OCMScraper("US"),
   };
 
   // Determine which countries to scrape

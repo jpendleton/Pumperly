@@ -116,6 +116,70 @@ describe("OCMScraper", () => {
     await expect(scraper.fetch()).rejects.toThrow("OCM HTTP 403");
   });
 
+  it("uses tiled grid requests for US and deduplicates overlapping results", async () => {
+    const { OCMScraper } = await import("./ocm");
+    const scraper = new OCMScraper("US");
+
+    const charger = {
+      ID: 99999,
+      OperatorInfo: { Title: "Tesla" },
+      AddressInfo: {
+        Title: "Tesla Supercharger Los Angeles",
+        AddressLine1: "123 Main St",
+        Town: "Los Angeles",
+        StateOrProvince: "CA",
+        Postcode: "90001",
+        Latitude: 34.05,
+        Longitude: -118.25,
+      },
+      StatusTypeID: 50,
+    };
+
+    // Every tile returns the same charger to simulate overlap between tiles
+    vi.mocked(fetch).mockResolvedValue({
+      ok: true,
+      json: async () => [charger],
+    } as Response);
+
+    const { stations, prices } = await scraper.fetch();
+
+    // Despite appearing in many tiles, the charger should be deduplicated to one entry
+    expect(stations).toHaveLength(1);
+    expect(prices).toHaveLength(0);
+    expect(stations[0].externalId).toBe("ocm-99999");
+    expect(stations[0].province).toBe("CA");
+    expect(stations[0].stationType).toBe("ev_charger");
+
+    // US uses tiled grid, so fetch should be called multiple times (one per tile)
+    expect(vi.mocked(fetch).mock.calls.length).toBeGreaterThan(1);
+
+    // Each tile request should include lat/lon/distance params, not just countrycode
+    const firstUrl = vi.mocked(fetch).mock.calls[0][0] as string;
+    expect(firstUrl).toContain("latitude=");
+    expect(firstUrl).toContain("longitude=");
+    expect(firstUrl).toContain("distance=");
+    expect(firstUrl).toContain("countrycode=US");
+  });
+
+  it("uses a single request for small countries", async () => {
+    const { OCMScraper } = await import("./ocm");
+    const scraper = new OCMScraper("ES");
+
+    vi.mocked(fetch).mockResolvedValue({
+      ok: true,
+      json: async () => [],
+    } as Response);
+
+    await scraper.fetch();
+
+    // Small countries make exactly one request
+    expect(vi.mocked(fetch).mock.calls.length).toBe(1);
+    const url = vi.mocked(fetch).mock.calls[0][0] as string;
+    expect(url).toContain("countrycode=ES");
+    // No lat/lon tiling params for small countries
+    expect(url).not.toContain("latitude=");
+  });
+
   it("skips POIs with invalid coordinates", async () => {
     const { OCMScraper } = await import("./ocm");
     const scraper = new OCMScraper("NL");

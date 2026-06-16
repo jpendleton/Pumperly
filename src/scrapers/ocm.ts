@@ -13,6 +13,23 @@ const BASE_URL = "https://api.openchargemap.io/v3/poi/";
 const API_KEY = process.env.PUMPERLY_OCM_API_KEY ?? "";
 const MAX_RESULTS = 5000; // Keep moderate to avoid OCM timeouts
 
+// Countries where a single OCM countrycode query would exceed MAX_RESULTS.
+// Each entry defines a lat/lon bounding grid with overlapping radius circles,
+// mirroring the tiling approach used by the Germany (Tankerkoenig) scraper.
+// Grid points near borders are still filtered by countrycode, so foreign
+// stations are excluded even when a radius circle crosses a border.
+// Note: Alaska and Hawaii are not covered by the US grid below — the
+// continental US accounts for the overwhelming majority of chargers.
+const TILED_GRIDS: Record<string, {
+  latMin: number; latMax: number; lonMin: number; lonMax: number;
+  latStep: number; lonStep: number; radiusKm: number;
+}> = {
+  // Continental US bbox: lat 24.5–49.5, lon -125 to -66
+  // 2.5° lat × 3.5° lon steps with 200km radius ensures overlap.
+  // ~10 × 17 = ~170 queries; well within capacity for ~70K US chargers.
+  US: { latMin: 24.5, latMax: 49.5, lonMin: -125, lonMax: -66, latStep: 2.5, lonStep: 3.5, radiusKm: 200 },
+};
+
 interface OCMConnection {
   ConnectionTypeID: number;
   ConnectionType?: { Title: string };
@@ -66,66 +83,112 @@ export class OCMScraper extends BaseScraper {
       return { stations: [], prices: [] };
     }
 
-    const url = new URL(BASE_URL);
-    url.searchParams.set("output", "json");
-    url.searchParams.set("countrycode", this.country);
-    url.searchParams.set("maxresults", String(MAX_RESULTS));
-    url.searchParams.set("compact", "true");
-    url.searchParams.set("verbose", "false");
-    // Only include operational stations (StatusTypeID 50 = Operational)
-    url.searchParams.set("statustypeid", "50");
+    const grid = TILED_GRIDS[this.country];
+    const stationMap = new Map<string, RawStation>();
 
-    const res = await fetch(url.toString(), {
-      headers: {
-        "X-API-Key": API_KEY,
-        Accept: "application/json",
-        "User-Agent": "Pumperly/1.0",
-      },
-      signal: AbortSignal.timeout(120_000),
-    });
+    if (grid) {
+      // Tiled fetch for large countries: iterate a grid of overlapping radius queries.
+      const tiles: Array<{ lat: number; lon: number }> = [];
+      for (let lat = grid.latMin; lat <= grid.latMax; lat += grid.latStep) {
+        for (let lon = grid.lonMin; lon <= grid.lonMax; lon += grid.lonStep) {
+          tiles.push({ lat: Math.round(lat * 1000) / 1000, lon: Math.round(lon * 1000) / 1000 });
+        }
+      }
 
-    if (!res.ok) {
-      throw new Error(`OCM HTTP ${res.status}: ${await res.text().catch(() => "")}`);
-    }
+      for (let i = 0; i < tiles.length; i++) {
+        const { lat, lon } = tiles[i];
+        const url = new URL(BASE_URL);
+        url.searchParams.set("output", "json");
+        url.searchParams.set("countrycode", this.country);
+        url.searchParams.set("latitude", String(lat));
+        url.searchParams.set("longitude", String(lon));
+        url.searchParams.set("distance", String(grid.radiusKm));
+        url.searchParams.set("distanceunit", "km");
+        url.searchParams.set("maxresults", String(MAX_RESULTS));
+        url.searchParams.set("compact", "true");
+        url.searchParams.set("verbose", "false");
+        url.searchParams.set("statustypeid", "50");
 
-    const pois: OCMPOI[] = await res.json();
-    const stations: RawStation[] = [];
+        try {
+          const res = await fetch(url.toString(), {
+            headers: { "X-API-Key": API_KEY, Accept: "application/json", "User-Agent": "Pumperly/1.0" },
+            signal: AbortSignal.timeout(120_000),
+          });
 
-    for (const poi of pois) {
-      const addr = poi.AddressInfo;
-      if (!addr || !addr.Latitude || !addr.Longitude) continue;
+          if (!res.ok) {
+            console.warn(`[${this.source}] HTTP ${res.status} for tile ${i + 1}/${tiles.length} (${lat},${lon})`);
+          } else {
+            const pois: OCMPOI[] = await res.json();
+            for (const poi of pois) this.parsePOI(poi, stationMap);
+          }
+        } catch (err) {
+          console.warn(`[${this.source}] Error for tile ${i + 1}/${tiles.length} (${lat},${lon}):`, err);
+        }
 
-      // Basic coordinate sanity
-      if (addr.Latitude < -90 || addr.Latitude > 90) continue;
-      if (addr.Longitude < -180 || addr.Longitude > 180) continue;
+        if (i % 25 === 24) {
+          console.log(`[${this.source}] ${this.country}: progress ${i + 1}/${tiles.length} tiles, ${stationMap.size} unique stations`);
+        }
+        // Small delay between requests to avoid rate limiting
+        await new Promise((r) => setTimeout(r, 200));
+      }
 
-      const externalId = `ocm-${poi.ID}`;
-      const brand = poi.OperatorInfo?.Title?.trim() || null;
-      const name =
-        addr.Title?.trim() ||
-        (brand ? `${brand} Charging` : `EV Charger ${poi.ID}`);
+      console.log(`[${this.source}] ${this.country}: completed ${tiles.length} tiles, ${stationMap.size} unique stations`);
+    } else {
+      // Single-request fetch for smaller countries
+      const url = new URL(BASE_URL);
+      url.searchParams.set("output", "json");
+      url.searchParams.set("countrycode", this.country);
+      url.searchParams.set("maxresults", String(MAX_RESULTS));
+      url.searchParams.set("compact", "true");
+      url.searchParams.set("verbose", "false");
+      url.searchParams.set("statustypeid", "50");
 
-      const addressParts = [addr.AddressLine1, addr.Postcode].filter(Boolean);
-      const address = addressParts.join(", ") || name;
-
-      stations.push({
-        externalId,
-        name,
-        brand,
-        address,
-        city: addr.Town?.trim() || "",
-        province: addr.StateOrProvince?.trim() || null,
-        latitude: addr.Latitude,
-        longitude: addr.Longitude,
-        stationType: "ev_charger",
+      const res = await fetch(url.toString(), {
+        headers: { "X-API-Key": API_KEY, Accept: "application/json", "User-Agent": "Pumperly/1.0" },
+        signal: AbortSignal.timeout(120_000),
       });
-    }
 
-    console.log(
-      `[${this.source}] ${this.country}: ${pois.length} POIs from API → ${stations.length} valid stations`,
-    );
+      if (!res.ok) {
+        throw new Error(`OCM HTTP ${res.status}: ${await res.text().catch(() => "")}`);
+      }
+
+      const pois: OCMPOI[] = await res.json();
+      for (const poi of pois) this.parsePOI(poi, stationMap);
+
+      console.log(`[${this.source}] ${this.country}: ${pois.length} POIs from API → ${stationMap.size} valid stations`);
+    }
 
     // EV chargers don't have fuel prices — return empty prices array
-    return { stations, prices: [] };
+    return { stations: Array.from(stationMap.values()), prices: [] };
+  }
+
+  private parsePOI(poi: OCMPOI, stationMap: Map<string, RawStation>): void {
+    const addr = poi.AddressInfo;
+    if (!addr || !addr.Latitude || !addr.Longitude) return;
+    if (addr.Latitude < -90 || addr.Latitude > 90) return;
+    if (addr.Longitude < -180 || addr.Longitude > 180) return;
+
+    const externalId = `ocm-${poi.ID}`;
+    if (stationMap.has(externalId)) return;
+
+    const brand = poi.OperatorInfo?.Title?.trim() || null;
+    const name =
+      addr.Title?.trim() ||
+      (brand ? `${brand} Charging` : `EV Charger ${poi.ID}`);
+
+    const addressParts = [addr.AddressLine1, addr.Postcode].filter(Boolean);
+    const address = addressParts.join(", ") || name;
+
+    stationMap.set(externalId, {
+      externalId,
+      name,
+      brand,
+      address,
+      city: addr.Town?.trim() || "",
+      province: addr.StateOrProvince?.trim() || null,
+      latitude: addr.Latitude,
+      longitude: addr.Longitude,
+      stationType: "ev_charger",
+    });
   }
 }

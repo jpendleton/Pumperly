@@ -126,6 +126,7 @@ const SCRAPERS: Record<string, Array<() => BaseScraper>> = {
   EV_AU: [() => new OCMScraper("AU")],
   EV_AR: [() => new OCMScraper("AR")],
   EV_MX: [() => new OCMScraper("MX")],
+  EV_US: [() => new OCMScraper("US")],
 };
 
 function usage(): never {
